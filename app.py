@@ -727,6 +727,10 @@ def _blocked_error(exc: Exception) -> bool:
             # TikTok anti-bot challenge served to datacenter IPs — yt-dlp's
             # challenge solver fails on it (yt-dlp issue #17403):
             "unexpected response from webpage request",
+            # TikTok serves datacenter IPs a page with the caption but blank
+            # video fields — yt-dlp loads it fine, then finds nothing to play.
+            # Same video lists formats from a residential IP on the same version.
+            "no video formats found",
             # Instagram served an empty/HTML body to the logged-in API call
             # (stale or flagged session cookies) — newer yt-dlp makes this fatal:
             "failed to parse json",
@@ -7583,6 +7587,91 @@ def _extract_recipe_from_video_caption(meta: dict, *, language: str | None = Non
         return None
 
 
+_YOUTUBE_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+
+
+def _youtube_video_id(url: str) -> str | None:
+    """11-char video id from any YouTube link shape (shorts/, watch?v=, youtu.be/, embed/, live/)."""
+    try:
+        p = urlparse(url or "")
+    except Exception:
+        return None
+    host = (p.hostname or "").lower()
+    path = p.path or ""
+    vid = None
+    if host == "youtu.be":
+        vid = path.strip("/").split("/")[0]
+    elif host == "youtube.com" or host.endswith(".youtube.com"):
+        m = re.match(r"^/(?:shorts|embed|live|v)/([^/?#]+)", path)
+        if m:
+            vid = m.group(1)
+        elif path.rstrip("/") == "/watch":
+            vid = (parse_qs(p.query).get("v") or [None])[0]
+    return vid if vid and _YOUTUBE_VIDEO_ID_RE.match(vid) else None
+
+
+def _iso8601_duration_seconds(value: str | None) -> int | None:
+    m = re.match(r"^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$", (value or "").strip())
+    if not m or not any(m.groups()):
+        return None
+    d, h, mi, sec = (int(g or 0) for g in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + sec
+
+
+def _youtube_data_api_info(video_url: str) -> dict | None:
+    """YouTube only: title/description/duration/thumbnail from the official YouTube
+    Data API (videos.list, 1 quota unit), shaped like yt-dlp's info dict.
+
+    Why: on Render every yt-dlp YouTube call is bot-checked ("Sign in to confirm
+    you're not a bot") and then retried through the proxy, so just reading the
+    description took most of a minute. The Data API is not IP-challenged and
+    answers in well under a second. Opt-in via YOUTUBE_API_KEY; returns None when
+    the key is unset or the call fails, and the caller falls back to yt-dlp.
+    """
+    api_key = (os.getenv("YOUTUBE_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    video_id = _youtube_video_id(video_url)
+    if not video_id:
+        return None
+    t0 = time.time()
+    try:
+        resp = requests.get(
+            "https://www.googleapis.com/youtube/v3/videos",
+            params={"part": "snippet,contentDetails", "id": video_id},
+            headers={"X-Goog-Api-Key": api_key},  # header, so the key never appears in a URL/log
+            timeout=float(os.getenv("YOUTUBE_API_TIMEOUT", "4")),
+        )
+        if resp.status_code != 200:
+            print(f"⚠️ YouTube Data API HTTP {resp.status_code}; falling back to yt-dlp metadata")
+            return None
+        items = (resp.json() or {}).get("items") or []
+        if not items:
+            print("⚠️ YouTube Data API returned no video; falling back to yt-dlp metadata")
+            return None
+        snippet = items[0].get("snippet") or {}
+        thumbs = snippet.get("thumbnails") or {}
+        thumbnail = next(
+            (thumbs[k]["url"] for k in ("maxres", "standard", "high", "medium", "default")
+             if isinstance(thumbs.get(k), dict) and thumbs[k].get("url")),
+            None,
+        )
+        info = {
+            "id": video_id,
+            "title": snippet.get("title") or "",
+            "description": snippet.get("description") or "",
+            "duration": _iso8601_duration_seconds((items[0].get("contentDetails") or {}).get("duration")),
+            "thumbnail": thumbnail,
+            "extractor_key": "Youtube",
+            "webpage_url": f"https://www.youtube.com/watch?v={video_id}",
+        }
+        print(f"📋 YouTube metadata via Data API in {time.time() - t0:.2f}s")
+        return info
+    except Exception as e:
+        print(f"⚠️ YouTube Data API failed ({type(e).__name__}); falling back to yt-dlp metadata")
+        return None
+
+
 def _youtube_description_recipe(meta: dict | None) -> dict | None:
     """YouTube only: recipe written in the video description (common on silent Shorts).
 
@@ -9838,6 +9927,39 @@ def _fetch_instagram_page_caption(url: str) -> str | None:
         return None
 
 
+def _tiktok_oembed_thumbnail(video_url: str) -> str | None:
+    """Last-resort TikTok cover via the public oEmbed endpoint.
+
+    Used when both yt-dlp metadata and the page scrape return no cover (TikTok
+    serves some requests a page with the caption but blank video fields — the
+    same response that makes yt-dlp raise "No video formats found!"). oEmbed is
+    a separate endpoint and does not depend on the video page. Best-effort:
+    returns None on any failure. Disable with EXTRACT_RECIPE_TIKTOK_OEMBED=0.
+    """
+    if (os.getenv("EXTRACT_RECIPE_TIKTOK_OEMBED") or "1").strip().lower() in ("0", "false", "no"):
+        return None
+    if "tiktok.com" not in (video_url or "").lower():
+        return None
+    try:
+        resp = requests.get(
+            "https://www.tiktok.com/oembed",
+            params={"url": _strip_url_query(video_url)},
+            headers=_slideshow_request_headers(),
+            timeout=float(os.getenv("EXTRACT_RECIPE_TIKTOK_OEMBED_TIMEOUT", "4")),
+        )
+        if resp.status_code != 200:
+            print(f"⚠️ TikTok oEmbed HTTP {resp.status_code}; no thumbnail")
+            return None
+        thumb = (resp.json() or {}).get("thumbnail_url")
+        if isinstance(thumb, str) and thumb.startswith(("http://", "https://")):
+            return thumb
+        print("⚠️ TikTok oEmbed returned no thumbnail_url")
+        return None
+    except Exception as e:
+        print(f"⚠️ TikTok oEmbed failed ({type(e).__name__}); no thumbnail")
+        return None
+
+
 def _fetch_social_reel_meta(video_url: str) -> dict:
     """Parallel page fetch + yt-dlp info for TikTok/IG."""
     lowered = (video_url or "").lower()
@@ -9895,6 +10017,14 @@ def _fetch_social_reel_meta(video_url: str) -> dict:
     if not meta.get("thumbnail") and page_box.get("thumbnail"):
         meta["thumbnail"] = page_box["thumbnail"]
         print("🖼️ Thumbnail recovered from page scrape (yt-dlp metadata unavailable)")
+    # Still nothing (page had the caption but no cover): ask TikTok's oEmbed.
+    if not meta.get("thumbnail") and "tiktok.com" in lowered:
+        oembed_thumb = _tiktok_oembed_thumbnail(video_url)
+        if oembed_thumb:
+            meta["thumbnail"] = oembed_thumb
+            print("🖼️ Thumbnail recovered from TikTok oEmbed")
+        else:
+            print("🖼️ No TikTok thumbnail from yt-dlp, page scrape, or oEmbed")
 
     existing = (meta.get("description") or "").strip()
     title = (meta.get("title") or "").strip()
@@ -10820,7 +10950,13 @@ def extract_recipe_from_video_internal(video_url: str):
     yt_prefetched_meta: dict | None = None
     if is_youtube_url(video_url):
         try:
-            info = _yt_meta(video_url)
+            t_meta = time.time()
+            # Official Data API first when YOUTUBE_API_KEY is set (fast, not bot-checked);
+            # otherwise / on failure the original yt-dlp metadata fetch.
+            info = _youtube_data_api_info(video_url)
+            if info is None:
+                info = _yt_meta(video_url)
+                print(f"📋 YouTube metadata via yt-dlp in {time.time() - t_meta:.2f}s")
             yt_prefetched_meta = _video_meta_from_yt_info(info, video_url)
             _assert_youtube_shorts_duration(yt_prefetched_meta.get("duration"))
         except YouTubeVideoTooLongError as e:
@@ -11133,7 +11269,9 @@ def extract_recipe_from_video_internal(video_url: str):
                     print(f"📝 YouTube description has the recipe ({time.time() - t_desc:.2f}s); skipping transcript + vision")
                     meta = yt_desc_meta
                     source = _build_video_recipe_source(video_url, meta, yt_desc_recipe)
+                    t_fin = time.time()
                     lang = _finalize_recipe_for_response(yt_desc_recipe, meta)
+                    print(f"📝 YouTube description recipe finalized in {time.time() - t_fin:.2f}s")
                     tags = extract_recipe_tags(yt_desc_recipe)
                     _result = {"source": source, "recipe": yt_desc_recipe, "tags": tags, "transcript": None, "extraction": {"method": "caption_llm", "confidence": 0.5}, "meta": meta}
                     return _return_video_extract_result(_result, url_key, video_url, meta, language=lang)

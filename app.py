@@ -61,6 +61,7 @@ _plan_meal_history_lock = Lock()
 # L1 = per-worker in-memory dict (hot), L2 = Firestore (survives deploys,
 # shared across workers). See recipe_cache.py for design + invalidation.
 from recipe_cache import RecipeCache
+import facebook_photo_post as fb_photo
 _recipe_cache = RecipeCache()
 _recipe_cache_lock = Lock()  # now only guards _lang_detect_cache
 _lang_detect_cache: dict[str, str] = {}
@@ -406,7 +407,10 @@ def _needs_share_resolution(url: str) -> bool:
     host = (p.hostname or "").lower()
     if host in _SHARE_LINK_HOSTS:
         return True
-    return _is_facebook_host(host) and bool(_SHARE_PATH_RE.match(p.path or ""))
+    if not _is_facebook_host(host):
+        return False
+    # A login wall that still names its target (?next=<post>) is a wrapper too.
+    return bool(_SHARE_PATH_RE.match(p.path or "")) or bool(fb_photo.login_wall_target(url))
 
 
 def _resolve_share_url(url: str) -> str:
@@ -420,6 +424,10 @@ def _resolve_share_url(url: str) -> str:
     try:
         if not _needs_share_resolution(url):
             return url
+        # Handed a login wall directly: the post it guards is in ?next=.
+        walled = fb_photo.login_wall_target(url)
+        if walled:
+            return fb_photo.canonical_facebook_url(walled)
         was_facebook = _is_facebook_host((urlparse(url).hostname or "")) or \
             (urlparse(url).hostname or "").lower() in {
                 "fb.watch", "www.fb.watch", "fb.com", "www.fb.com",
@@ -474,6 +482,16 @@ def _resolve_share_url(url: str) -> str:
         # the host still looks right. Keep the original so the caller can try
         # another path instead of extracting the wall.
         if _is_dead_end_url(p):
+            # Facebook's wall names the page it is guarding in ?next=. The share
+            # link DID resolve (e.g. to /photo.php?fbid=...); only the fetch of
+            # that page was refused. Returning the target lets photo posts take
+            # the photo path instead of yt-dlp failing on the wall with
+            # "Unsupported URL: https://www.facebook.com/login/?next=...".
+            target = fb_photo.login_wall_target(final) if was_facebook else None
+            if target and not _SHARE_PATH_RE.match(urlparse(target).path or ""):
+                recovered = fb_photo.canonical_facebook_url(target)
+                print(f"[resolve] share link walled; recovered target {recovered[:120]} for {url[:120]}")
+                return recovered
             print(f"[resolve] share link resolved to a wall ({p.path}) for {url[:120]}")
             return url
 
@@ -504,7 +522,9 @@ def _resolve_share_url(url: str) -> str:
             # it on is what produced "Unsupported URL".
             print(f"[resolve] facebook share link did not resolve past /share/ for {url[:120]}")
             return url
-        return f"https://www.facebook.com{p.path}"
+        # Keep the params that identify the object: /photo.php?fbid=..., and
+        # story.php / permalink.php live entirely in the query string.
+        return fb_photo.canonical_facebook_url(final)
     except Exception as e:
         print(f"[resolve] share-url resolution failed for {url}: {e}")
         return url
@@ -10379,6 +10399,10 @@ _IG_PHOTO_MAX_IMAGES = 6
 _RECIPE_HEADING_RE = re.compile(r"^[^\w\n]*ingredients?\b[^\w\n]*$", re.I | re.M)
 
 
+def _a_or_an(word: str) -> str:
+    return "an" if (word or "")[:1].lower() in "aeiou" else "a"
+
+
 def _caption_recipe_count(caption: str) -> int:
     """How many separate recipes a caption holds: one 'Ingredients' heading each."""
     return len(_RECIPE_HEADING_RE.findall(caption or ""))
@@ -10417,7 +10441,9 @@ def _post_image_data_urls(image_urls: list[str]) -> list[str]:
     return [u for u in out if u]
 
 
-def extract_recipes_from_post_llm(image_data_urls: list[str], caption: str) -> list[dict]:
+def extract_recipes_from_post_llm(
+    image_data_urls: list[str], caption: str, *, platform: str = "Instagram"
+) -> list[dict]:
     """Vision + caption, ONE call, returning EVERY recipe in the post separately.
 
     Handles: one photo + full recipe in caption, recipe-card images, and roundup
@@ -10432,7 +10458,7 @@ def extract_recipes_from_post_llm(image_data_urls: list[str], caption: str) -> l
         '"potassium_mg":"","calcium_mg":"","iron_mg":"","vitamin_a_mcg":"","vitamin_c_mg":"","vitamin_d_mcg":""}}'
     )
     system = (
-        "You extract recipes from an Instagram photo post: its image(s) and its caption. "
+        f"You extract recipes from {_a_or_an(platform)} {platform} photo post: its image(s) and its caption. "
         "A post may contain ONE recipe or SEVERAL distinct recipes (e.g. '6 breakfast casseroles'). "
         f'Return ONLY JSON: {{"recipes":[{one}, ...]}} with one entry per distinct dish, in the order they appear. '
         "Rules: (1) Match each recipe across sources by its name; the caption usually has the fuller text, "
@@ -10445,7 +10471,7 @@ def extract_recipes_from_post_llm(image_data_urls: list[str], caption: str) -> l
         f"meal_type: Breakfast|Lunch|Dinner|Snack. {_RECIPE_NUTRITION_PROMPT_RULE}{lang_rule} JSON only."
     )
     content = [{"type": "text", "text": (
-        f"Instagram post with {len(image_data_urls)} image(s).\n\nCAPTION:\n{(caption or '').strip()[:12000]}"
+        f"{platform} post with {len(image_data_urls)} image(s).\n\nCAPTION:\n{(caption or '').strip()[:12000]}"
     )}]
     for u in image_data_urls:
         content.append({"type": "image_url", "image_url": {"url": u, "detail": "high"}})
@@ -10593,6 +10619,138 @@ def _try_instagram_photo_post_fast_path(url: str, url_key: str):
     return jsonify(_apply_extract_recipe_image_pref(result)), 200
 
 
+def _facebook_photo_session_factories() -> list:
+    """Cookie-less first (public photo pages are served logged-out, and a stale
+    cookie jar is itself a reason Facebook answers with a login wall), then the
+    configured cookie jar for posts that do need a session."""
+    factories = [requests.Session]
+    if _prepare_cookiefile():
+        factories.append(_slideshow_requests_session)
+    return factories
+
+
+def _try_facebook_photo_post_fast_path(url: str, url_key: str, *, any_post: bool = False):
+    """Facebook PHOTO posts never go through the video download — yt-dlp has no
+    extractor for /photo.php and fails with "Unsupported URL" (usually on the
+    login wall Facebook redirects it to). These posts are typically a recipe
+    card or a roundup image ("Christmas cookie bars: 8 ways") with the recipes
+    written out in the caption, so the recipe comes from caption + image(s),
+    and a post with several recipes returns all of them.
+
+    any_post=True also accepts non-photo Facebook URLs (text/photo posts,
+    unresolved share links) via the public embed; used only as a fallback after
+    the video download has already failed.
+
+    Returns None (caller continues / keeps its original error) when the URL is
+    not a Facebook photo, the post can't be read, or it holds no recipe.
+
+    Response matches the Instagram photo-post path: `recipe` is the first
+    recipe; `recipes` and `recipe_count` are added only when there are several.
+    """
+    if not _is_facebook_url(url):
+        return None
+    is_photo = fb_photo.facebook_photo_ref(url) is not None
+    if not is_photo and not any_post:
+        return None
+    t0 = time.time()
+    try:
+        post = fb_photo.fetch_facebook_photo_post(
+            url,
+            session_factories=_facebook_photo_session_factories(),
+            proxy=SOCIAL_PROXY or None,
+            proxy_first=SOCIAL_USE_PROXY,
+            budget_sec=max(6.0, EXTRACT_RECIPE_RESPONSE_BUDGET_SEC - 6.0),
+        )
+    except Exception as e:
+        print(f"⚠️ FB photo fast-path: fetch failed: {type(e).__name__}: {str(e)[:150]}")
+        return None
+    if not post:
+        print(f"📷 FB photo post: could not read {url[:120]} (walled on page and embed)")
+        return None
+    image_urls = post["image_urls"]
+    caption = (post["caption"] or "").strip()
+    if not image_urls and not caption:
+        return None
+
+    n_in_caption = _caption_recipe_count(caption)
+    meta = {
+        "title": (caption.splitlines() or [""])[0][:150],
+        "description": caption,
+        "provider": "facebook.com",
+        "extractor": "facebook_photo_post",
+        "webpage_url": post.get("canonical") or post.get("url") or url,
+        "thumbnail": image_urls[0] if image_urls else "",
+        "image_count": len(image_urls),
+        "uploader": post.get("author") or "",
+    }
+    print(f"📷 FB photo post ({post['source']}): {len(image_urls)} image(s), caption {len(caption)} chars, "
+          f"{n_in_caption} 'Ingredients' heading(s)")
+
+    recipes: list[dict] = []
+    method = ""
+    # Cheapest path: one complete recipe written out in the caption → text only.
+    if n_in_caption <= 1 and _caption_has_full_recipe_text(caption):
+        try:
+            r = _extract_recipe_from_video_caption(meta)
+        except Exception as e:
+            print(f"⚠️ FB photo post: caption extraction failed: {str(e)[:150]}")
+            r = None
+        if _recipe_has_ingredients_and_steps(r):
+            recipes, method = [r], "caption_llm"
+            print("📝 FB photo post: full recipe read from caption")
+    if not recipes:
+        data_urls = _post_image_data_urls(image_urls) if image_urls else []
+        if not data_urls and not caption:
+            return None
+        t_llm = time.time()
+        try:
+            raw = extract_recipes_from_post_llm(data_urls, caption, platform="Facebook")
+        except Exception as e:
+            print(f"⚠️ FB photo-post extraction failed: {type(e).__name__}: {str(e)[:200]}")
+            return None
+        recipes = [_normalize_extracted_recipe(r) for r in raw]
+        recipes = [r for r in recipes if _recipe_has_usable_content(r) and (
+            r.get("ingredients") or r.get("instructions"))]
+        method = "photo_post_vision" if len(recipes) <= 1 else "photo_post_multi_recipe"
+        print(f"🧠 FB photo-post LLM: {len(recipes)} recipe(s) in {time.time() - t_llm:.2f}s")
+    if not recipes:
+        return None
+
+    def _fin(r):
+        return _finalize_recipe_for_response(r, meta)
+    if len(recipes) == 1:
+        langs = [_fin(recipes[0])]
+    else:
+        with ThreadPoolExecutor(max_workers=min(6, len(recipes))) as ex:
+            langs = list(ex.map(_fin, recipes))
+
+    first = recipes[0]
+    source = {
+        "type": "facebook_post",
+        "url": url,
+        "provider": "facebook.com",
+        "title": meta["title"] or first.get("name", ""),
+        "image": image_urls[0] if image_urls else "",
+        "source_type": determine_source_type(url),
+    }
+    result = {
+        "source": source,
+        "recipe": first,
+        "tags": extract_recipe_tags(first),
+        "transcript": None,
+        "extraction": {"method": method, "confidence": 0.7},
+        "meta": meta,
+        "language": langs[0],
+    }
+    if len(recipes) > 1:
+        result["recipes"] = recipes
+        result["recipe_count"] = len(recipes)
+    result = _apply_response_language(result, url, meta)
+    _recipe_cache.set(url_key, result)
+    print(f"✅ FB photo post: {len(recipes)} recipe(s) via {method} in {time.time() - t0:.2f}s")
+    return jsonify(_apply_extract_recipe_image_pref(result)), 200
+
+
 def _try_slideshow_fallback_on_download_error(
     url: str, url_key: str, *, download_error: str | None = None
 ):
@@ -10612,6 +10770,10 @@ def _try_slideshow_fallback_on_download_error(
         slideshow = _fetch_tiktok_photo_slideshow(url, resolved=resolved)
     if not slideshow and _is_instagram_post_url(url):
         slideshow = _fetch_instagram_carousel_slideshow(url)
+    if not slideshow and _is_facebook_url(url) and "unsupported url" in (download_error or "").lower():
+        # yt-dlp found no video at all (a photo/text post, or a share link that
+        # only ever resolved to a login wall). Read the post via the public embed.
+        return _try_facebook_photo_post_fast_path(url, url_key, any_post=True)
     if not slideshow:
         return None
     cache_url = resolved if _is_tiktok_photo_url(resolved) else url
@@ -10942,6 +11104,10 @@ def extract_recipe_from_video_internal(video_url: str):
     ig_photo_resp = _try_instagram_photo_post_fast_path(video_url, url_key)
     if ig_photo_resp is not None:
         return ig_photo_resp
+
+    fb_photo_resp = _try_facebook_photo_post_fast_path(video_url, url_key)
+    if fb_photo_resp is not None:
+        return fb_photo_resp
 
     resolved_tt = _resolve_tiktok_short_url(video_url)
     if _is_tiktok_photo_url(video_url) or _is_tiktok_photo_url(resolved_tt):

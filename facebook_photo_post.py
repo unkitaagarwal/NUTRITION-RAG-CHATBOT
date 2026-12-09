@@ -149,6 +149,47 @@ def canonical_facebook_photo_url(url: str) -> str | None:
     return "https://www.facebook.com/photo.php?" + urlencode(q)
 
 
+def _reel_id_from_story_url(p) -> str | None:
+    """Reel id when a /share/r/ link was redirected to story.php.
+
+    /share/r/<code>/ -> /story.php?story_fbid=<reel id>&id=<page>&share_url=<the /share/r/ link>
+    The numeric story_fbid IS the reel id (the post's own permalink is
+    /reel/<story_fbid>/), and /reel/<id>/ is the shape yt-dlp extracts best.
+    Only applied when share_url proves the link was a reel share.
+    """
+    try:
+        if not re.match(r"^/story\.php/?$", p.path or "", re.I):
+            return None
+        qs = parse_qs(p.query)
+        fbid = (qs.get("story_fbid") or [""])[0]
+        share = urlparse((qs.get("share_url") or [""])[0])
+        if fbid.isdigit() and is_facebook_host(share.hostname) and \
+                re.match(r"^/share/r/", share.path or "", re.I):
+            return fbid
+    except Exception:
+        pass
+    return None
+
+
+_UNSUPPORTED_URL_RE = re.compile(r"Unsupported URL:\s*(https?://[^\s'\"<>\x1b]+)", re.I)
+
+
+def target_from_unsupported_url_error(error: str) -> str | None:
+    """Canonical URL of the post named inside a yt-dlp wall error, or None.
+
+    yt-dlp's generic extractor follows a share link to Facebook's login wall
+    and reports  "ERROR: Unsupported URL: https://www.facebook.com/login/?next=<post>".
+    The post it could not reach is right there in ?next=.
+    """
+    m = _UNSUPPORTED_URL_RE.search(error or "")
+    if not m:
+        return None
+    target = login_wall_target(m.group(1).rstrip(".,;)"))
+    if not target or re.match(r"^/share(?:/|$)", urlparse(target).path or "", re.I):
+        return None
+    return canonical_facebook_url(target)
+
+
 def canonical_facebook_url(url: str) -> str:
     """Canonical www.facebook.com URL that KEEPS the params identifying the
     object. Several Facebook objects live entirely in the query string
@@ -159,6 +200,9 @@ def canonical_facebook_url(url: str) -> str:
     if photo:
         return photo
     p = urlparse(url)
+    reel = _reel_id_from_story_url(p)
+    if reel:
+        return f"https://www.facebook.com/reel/{reel}/"
     kept = [(k, v) for k, v in parse_qsl(p.query, keep_blank_values=False)
             if k in _FB_IDENTITY_PARAMS]
     out = f"https://www.facebook.com{p.path}"

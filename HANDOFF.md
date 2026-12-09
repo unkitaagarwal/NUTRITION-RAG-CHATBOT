@@ -84,6 +84,64 @@ the extractor as if it were the post.
 **Unverified in production.** In the A/B, 0 of 138 Facebook URLs worked on either
 version because the test box had no FB cookies. Logic is unit-tested; end-to-end is not.
 
+### 2.2a Facebook photo posts (facebook_photo_post.py, app.py `_try_facebook_photo_post_fast_path`)
+
+**Bug:** `Unsupported URL: https://www.facebook.com/login/?next=https%3A%2F%2Fwww.facebook.com%2Fphoto.php%3Ffbid%3D...`
+A `/share/<id>/` link can point at a **photo** (recipe card / "8 ways" roundup with the
+recipes in the caption). Facebook redirects it to `/photo.php?fbid=..&set=a...`, walls
+that from a datacenter IP, and yt-dlp has no extractor for either URL.
+
+- `_resolve_share_url` now recovers the target from the wall's `?next=` (facebook.com
+  targets only) instead of giving up, and no longer drops the query string when
+  canonicalising (`/photo.php`, `story.php`, `permalink.php` are identified by it).
+- Photo URLs (`/photo.php?fbid=`, `/photo/?fbid=`, `/<page>/photos/.../<id>/`) skip yt-dlp.
+  Caption + image come from the photo page's embedded JSON, falling back to the public
+  embed `plugins/post.php?href=...` (served logged-out by design) when the page is walled.
+  Cookie-less first, then cookies, then `SOCIAL_PROXY`.
+- Recipes come from the same caption+vision call as Instagram photo posts
+  (`extract_recipes_from_post_llm(..., platform="Facebook")`); several recipes →
+  `recipes` + `recipe_count`, `extraction.method = photo_post_multi_recipe`.
+- Any other Facebook URL where yt-dlp says "Unsupported URL" gets one try via the embed
+  before the download error is returned.
+
+Tests: `python3 tests/test_facebook_photo_post.py` (no network). Markup was checked
+against the live post on 2026-12-08 from a residential browser; **the fetch itself is
+unverified from Render's IP.** `set=a.<album>` neighbours are other posts, so only
+`set=pcb.<post>` is treated as a multi-photo set. Recipes linked only in the first
+comment are not read.
+
+### 2.2b Facebook reel shares that die on the wall (`_retry_facebook_target_from_wall_error`)
+
+**Bug:** `/share/r/<code>/` → `Unsupported URL: .../login/?next=...story.php%3Fstory_fbid%3D<id>...`.
+yt-dlp's Facebook extractor does not match `/share/r/`, so the generic extractor follows
+it to the wall. This only happens when `_resolve_share_url` returned the share link
+unchanged (Facebook does not always redirect a plain `requests` client).
+
+- The post is named in the error's `?next=`; the pipeline is re-run once on it
+  (thread-local guard, no loops). Hooked into `_try_slideshow_fallback_on_download_error`,
+  so both download-error sites get it.
+- `story.php?story_fbid=<digits>` from a `/share/r/` link is rewritten to `/reel/<id>/`
+  (checked on a live reel: story_fbid == reel id). `/share/p/` and `pfbid` ids are left alone.
+- The retry reaches yt-dlp's real Facebook extractor, where a wall is a "login required"
+  error and therefore gets the `SOCIAL_PROXY` fallback; "Unsupported URL" never did.
+
+**Still depends on Render's IP (or the proxy / cookies) being allowed to load the reel.**
+
+### 2.2c Photo-post latency (IG + FB) — `_photo_post_vision_response`
+
+One LLM call writing all N recipes took 54s for an 8-recipe Facebook post. Now:
+index call (recipe names, tiny output) → one call PER recipe in parallel
+(`extract_one_post_recipe_llm`) that returns the finished card: source ingredients/steps,
+plus description, times, nutrition, and — only when the post has none — written steps
+(`instructions_generated`) or ingredients (`ingredients_generated`, **new flag**).
+`_finalize_recipe_for_response(..., keep_description=True)` then only backfills gaps.
+
+Safety net: at `EXTRACT_RECIPE_RESPONSE_BUDGET_SEC - 1.5` the finished recipes are returned
+with `partial: true` / `recipe_count_expected` (not cached); the rest finish in the
+background and the full set is cached. Knobs: `POST_RECIPE_MODEL`, `POST_RECIPE_WORKERS`,
+`POST_RECIPE_MAX_RECIPES`, `POST_RECIPE_ONE_MAX_TOKENS`.
+**Timing not yet measured against the live LLM.** `extract_recipes_from_post_llm` is unused.
+
 ### 2.3 YouTube
 
 `android_vr` was removed upstream 2026-10-20, degrading the client list.

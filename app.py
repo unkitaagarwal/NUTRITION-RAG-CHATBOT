@@ -62,6 +62,7 @@ _plan_meal_history_lock = Lock()
 # shared across workers). See recipe_cache.py for design + invalidation.
 from recipe_cache import RecipeCache
 import facebook_photo_post as fb_photo
+import threading as _threading
 _recipe_cache = RecipeCache()
 _recipe_cache_lock = Lock()  # now only guards _lang_detect_cache
 _lang_detect_cache: dict[str, str] = {}
@@ -6040,10 +6041,20 @@ def _finish_recipe_description(recipe: dict, future, *, language: str | None = N
     return text or _fallback_recipe_description(recipe, language=language)
 
 
-def _enrich_recipe_response(recipe: dict, *, language: str | None = None) -> None:
-    """Set meal_type, cuisine, diet_flags, description, and inferred metadata on recipe."""
+def _enrich_recipe_response(
+    recipe: dict, *, language: str | None = None, keep_description: bool = False
+) -> None:
+    """Set meal_type, cuisine, diet_flags, description, and inferred metadata on recipe.
+
+    keep_description=True: the extraction call already wrote the card description
+    (photo posts, where every extra LLM round-trip counts against the response
+    budget) — use it instead of a separate description call. Default is unchanged.
+    """
     if not recipe:
         return
+    ready_description = ""
+    if keep_description:
+        ready_description = _fit_recipe_description(str(recipe.get("description") or ""))
     # One language for the whole recipe (video paths pass the response language).
     _ensure_recipe_single_language(recipe, language)
     # Steps first, so time inference and nutrition below can use them.
@@ -6060,12 +6071,13 @@ def _enrich_recipe_response(recipe: dict, *, language: str | None = None) -> Non
             recipe["cuisine"] = ""
         recipe["diet_flags"] = []
     # Written in parallel with the metadata / nutrition estimates below.
-    desc_future = _start_recipe_description(
+    desc_future = None if ready_description else _start_recipe_description(
         recipe, language=language, source_description=str(recipe.get("description") or ""),
     )
     _fill_missing_recipe_metadata(recipe, language=language)
     _ensure_recipe_nutrition_macros(recipe, language=language)
-    recipe["description"] = _finish_recipe_description(recipe, desc_future, language=language)
+    recipe["description"] = ready_description or _finish_recipe_description(
+        recipe, desc_future, language=language)
 
 
 def _guess_difficulty_from_tags(tags: list[str]) -> str:
@@ -7026,7 +7038,7 @@ def _youtube_title_as_recipe_name(meta: dict | None) -> str:
     return re.sub(r"\s+", " ", title).strip(" -|·•")
 
 
-def _finalize_recipe_for_response(recipe: dict, meta: dict) -> str:
+def _finalize_recipe_for_response(recipe: dict, meta: dict, *, keep_description: bool = False) -> str:
     """Resolve language, enrich recipe, return ISO code for API response."""
     lang = _pop_recipe_language(recipe)
     if _meta_is_youtube(meta):
@@ -7039,7 +7051,7 @@ def _finalize_recipe_for_response(recipe: dict, meta: dict) -> str:
                 recipe["name"] = fallback_name
     elif not lang:
         lang = _resolve_response_language(meta, recipe, use_llm=False)
-    _enrich_recipe_response(recipe, language=lang)
+    _enrich_recipe_response(recipe, language=lang, keep_description=keep_description)
     return lang
 
 
@@ -10499,12 +10511,300 @@ def extract_recipes_from_post_llm(
     return [r for r in recipes if isinstance(r, dict)]
 
 
+# ── Multi-recipe posts: fan out so latency does not grow with recipe count ────
+_POST_RECIPE_MAX = max(1, int(os.getenv("POST_RECIPE_MAX_RECIPES", "12")))
+# Shared pool (not per-request) so jobs outlive a request that hit its budget.
+_post_recipe_executor = ThreadPoolExecutor(
+    max_workers=max(4, int(os.getenv("POST_RECIPE_WORKERS", "16"))),
+    thread_name_prefix="postrecipe",
+)
+
+
+def _post_llm_image_content(image_data_urls: list[str]) -> list[dict]:
+    return [{"type": "image_url", "image_url": {"url": u, "detail": "high"}} for u in image_data_urls]
+
+
+def list_post_recipe_names_llm(image_data_urls: list[str], caption: str, *, platform: str) -> list[str]:
+    """Names of the distinct recipes in a photo post, in order. Tiny output → fast."""
+    system = (
+        f"You look at {_a_or_an(platform)} {platform} photo post (image(s) + caption) and list the distinct "
+        'recipes it contains. Return ONLY JSON: {"recipes":["<dish name>", ...]} in the order they appear, '
+        "names exactly as written in the post. A post with one recipe returns one name. "
+        "Count every dish the post presents as a recipe, even if it only names it or links to it. "
+        "A post that is not about recipes at all -> {\"recipes\":[]}."
+    )
+    content = [{"type": "text", "text": f"CAPTION:\n{(caption or '').strip()[:6000]}"}]
+    content += _post_llm_image_content(image_data_urls)
+    model = os.getenv("POST_RECIPE_MODEL") or os.getenv("RECIPE_LLM_MODEL", "gpt-4o-mini")
+    completion = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
+        temperature=0,
+        response_format={"type": "json_object"},
+        timeout=15,
+        **_chat_completion_limit_kw(model, 300),
+    )
+    data = json.loads(completion.choices[0].message.content or "{}")
+    names, seen = [], set()
+    for n in (data.get("recipes") if isinstance(data, dict) else None) or []:
+        n = str(n.get("name") if isinstance(n, dict) else n or "").strip()
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            names.append(n)
+    return names[:_POST_RECIPE_MAX]
+
+
+def extract_one_post_recipe_llm(
+    image_data_urls: list[str], caption: str, name: str, all_names: list[str], *, platform: str
+) -> dict | None:
+    """One named recipe from a photo post, COMPLETE in a single round-trip.
+
+    The response budget has room for one LLM call per recipe after the index
+    call, not for the usual chain (extract → write missing steps → description
+    → times/nutrition, 3 more round-trips). So this one call returns the card
+    ready to serve:
+      * ingredients / steps exactly as the post gives them;
+      * if the post gives no steps (or no ingredients) for this dish, the model
+        writes them and says so: "instructions_generated" / "ingredients_generated";
+      * description, servings, times, meal_type, cuisine and per-serving nutrition.
+    Anything it leaves out is still backfilled by _enrich_recipe_response.
+    """
+    one = (
+        '{"language":"","name":"","description":"",'
+        '"ingredients":[{"name":"","quantity":""}],"ingredients_generated":false,'
+        '"instructions":["..."],"instructions_generated":false,'
+        '"servings":"","prep_time":"","cook_time":"","total_time":"",'
+        '"notes":[],"meal_type":"","cuisine":"",'
+        '"nutrition":{"calories":"","protein_g":"","carbs_g":"","fat_g":"","fiber_g":"","sugar_g":"",'
+        '"sodium_mg":"","cholesterol_mg":"","saturated_fat_g":"","potassium_mg":"","calcium_mg":"",'
+        '"iron_mg":"","vitamin_a_mcg":"","vitamin_c_mg":"","vitamin_d_mcg":""}}'
+    )
+    others = [n for n in all_names if n != name]
+    system = (
+        f"You turn ONE recipe from {_a_or_an(platform)} {platform} photo post (image(s) + caption) into a "
+        f"complete recipe card. Return ONLY JSON for the recipe named below: {one}. "
+        + (f"The post also contains other recipes ({'; '.join(others)[:600]}) — ignore them completely. "
+           if others else "")
+        + "SOURCE FIRST: (1) Copy this recipe's ingredients (with quantities) and steps from the text visible "
+        "in the image(s) and/or written in the caption; the caption usually has the fuller text, the image may "
+        "add or confirm — merge, do not duplicate. Do not add ingredients the post does not list. "
+        "(2) Ignore hashtags, links and calls to action; notes shared by all recipes "
+        "(e.g. 'all use a 9x13 dish, serve 12') apply to this one too. "
+        "COMPLETE WHAT IS MISSING: (3) If the post gives NO steps for this recipe, write 3-8 clear, realistic "
+        "home-cooking steps from its name and ingredients (one action per step, temperatures and times where "
+        "useful, no numbering, use every listed ingredient) and set instructions_generated=true; otherwise "
+        "keep the post's steps and set it false. "
+        "(4) If the post gives NO ingredients for this recipe (name only, or unreadable), write the standard "
+        "ingredient list with quantities for that dish and set ingredients_generated=true; otherwise false. "
+        "(5) servings, prep_time, cook_time, total_time: use the post's values, else estimate; times are "
+        "human-readable like \"15 mins\" or \"1 hr\", total = prep + cook. "
+        "(6) description: one sentence, at most 90 characters, saying what it tastes like, its standout "
+        "ingredients and what occasion it suits; plain words; don't repeat the full recipe name, don't start "
+        "with 'A', 'An' or 'This recipe', no numbers, hashtags, emoji or creator name. "
+        f"(7) meal_type: Breakfast|Lunch|Dinner|Snack. {_RECIPE_NUTRITION_PROMPT_RULE}"
+        f"{_source_language_prompt_rule()} JSON only."
+    )
+    content = [{"type": "text", "text": (
+        f"RECIPE TO EXTRACT: {name}\n\nCAPTION:\n{(caption or '').strip()[:12000]}"
+    )}]
+    content += _post_llm_image_content(image_data_urls)
+    model = os.getenv("POST_RECIPE_MODEL") or os.getenv("RECIPE_LLM_MODEL", "gpt-4o-mini")
+    completion = client.chat.completions.create(
+        model=model,
+        messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
+        temperature=0.1,
+        response_format={"type": "json_object"},
+        timeout=30,
+        **_chat_completion_limit_kw(model, int(os.getenv("POST_RECIPE_ONE_MAX_TOKENS", "1800"))),
+    )
+    data = json.loads(completion.choices[0].message.content or "{}")
+    if isinstance(data, dict) and isinstance(data.get("recipes"), list) and data["recipes"]:
+        data = data["recipes"][0]
+    if not isinstance(data, dict):
+        return None
+    if not str(data.get("name") or "").strip():
+        data["name"] = name
+    # Flags are only ever present when True (matches _ensure_recipe_instructions).
+    for flag, field in (("instructions_generated", "instructions"), ("ingredients_generated", "ingredients")):
+        if data.pop(flag, False) is True and data.get(field):
+            data[flag] = True
+    return data
+
+
+def _extract_post_recipes_parallel(
+    image_data_urls: list[str], caption: str, meta: dict, *, platform: str, deadline: float
+):
+    """Name the recipes, then extract + enrich each in its own thread.
+
+    Returns (recipes, langs, expected_count, pending) or None when the post
+    holds no recipe. `pending` is None when everything finished by `deadline`;
+    otherwise it is a callable that blocks until the stragglers finish and
+    returns the complete (recipes, langs) — the caller runs it in the background.
+    If nothing at all is finished at the deadline, waits for the first recipe
+    rather than returning empty-handed.
+    """
+    from concurrent.futures import wait as _wait, FIRST_COMPLETED
+
+    t_idx = time.time()
+    try:
+        names = list_post_recipe_names_llm(image_data_urls, caption, platform=platform)
+    except Exception as e:
+        print(f"⚠️ {platform} photo post: recipe index call failed: {type(e).__name__}: {str(e)[:150]}")
+        names = []
+    print(f"🧾 {platform} photo post: {len(names)} recipe name(s) in {time.time() - t_idx:.2f}s: "
+          f"{'; '.join(names)[:200]}")
+    if not names:
+        return None
+
+    def _job(name: str):
+        t = time.time()
+        try:
+            raw = extract_one_post_recipe_llm(image_data_urls, caption, name, names, platform=platform)
+        except Exception as e:
+            print(f"⚠️ {platform} photo post: extraction of {name[:50]!r} failed: "
+                  f"{type(e).__name__}: {str(e)[:150]}")
+            return None
+        t_x = time.time() - t
+        r = _normalize_extracted_recipe(raw) if raw else None
+        if not r or not _recipe_has_usable_content(r) or not (r.get("ingredients") or r.get("instructions")):
+            return None
+        gen = [k.split("_")[0] for k in ("ingredients_generated", "instructions_generated") if r.get(k)]
+        # The call above already wrote description/times/nutrition; this only
+        # backfills whatever it left out (normally no further LLM round-trip).
+        lang = _finalize_recipe_for_response(r, meta, keep_description=True)
+        print(f"🧠 {platform} photo post: {name[:50]!r} extracted in {t_x:.2f}s, "
+              f"finalized in {time.time() - t - t_x:.2f}s"
+              + (f" (generated: {', '.join(gen)})" if gen else ""))
+        return r, lang
+
+    futs = [_post_recipe_executor.submit(_job, n) for n in names]
+
+    def _collect(only_done: bool):
+        recs, langs = [], []
+        for f in futs:  # keep the post's order
+            if only_done and not f.done():
+                continue
+            try:
+                out = f.result()
+            except Exception as e:
+                print(f"⚠️ {platform} photo post: recipe job crashed: {type(e).__name__}: {str(e)[:150]}")
+                out = None
+            if out:
+                recs.append(out[0])
+                langs.append(out[1])
+        return recs, langs
+
+    _wait(futs, timeout=max(0.0, deadline - time.time()))
+    recs, langs = _collect(only_done=True)
+    hard_stop = time.time() + 25
+    while not recs and any(not f.done() for f in futs) and time.time() < hard_stop:
+        _wait([f for f in futs if not f.done()], timeout=hard_stop - time.time(),
+              return_when=FIRST_COMPLETED)
+        recs, langs = _collect(only_done=True)
+    if all(f.done() for f in futs):
+        return recs, langs, len(names), None
+    return recs, langs, len(names), (lambda: _collect(only_done=False))
+
+
 def _recipe_has_ingredients_and_steps(recipe: dict | None) -> bool:
     if not recipe:
         return False
     has_ing = any(isinstance(i, dict) and (i.get("name") or "").strip() for i in recipe.get("ingredients") or [])
     has_steps = any(str(x).strip() for x in recipe.get("instructions") or [])
     return has_ing and has_steps
+
+
+def _photo_post_result(
+    url: str, meta: dict, image_urls: list[str], recs: list[dict], langs: list[str],
+    method: str, *, source_type: str, provider: str,
+) -> dict:
+    """Response payload for a photo post: `recipe` is the first recipe;
+    `recipes` / `recipe_count` are added only when there are several."""
+    first = recs[0]
+    result = {
+        "source": {
+            "type": source_type,
+            "url": url,
+            "provider": provider,
+            "title": meta["title"] or first.get("name", ""),
+            "image": image_urls[0] if image_urls else "",
+            "source_type": determine_source_type(url),
+        },
+        "recipe": first,
+        "tags": extract_recipe_tags(first),
+        "transcript": None,
+        "extraction": {"method": method, "confidence": 0.7},
+        "meta": meta,
+        "language": langs[0],
+    }
+    if len(recs) > 1:
+        result["recipes"] = recs
+        result["recipe_count"] = len(recs)
+    return _apply_response_language(result, url, meta)
+
+
+def _photo_post_vision_response(
+    url: str, url_key: str, meta: dict, image_urls: list[str], caption: str, t0: float,
+    *, platform: str, source_type: str, provider: str, tag: str,
+):
+    """Image(s) + caption → recipes, answered inside the response budget.
+    Shared by Instagram and Facebook photo posts.
+
+    All of this is LLM time. One call that writes out all N recipes is ~N x
+    slower than a single recipe (54s measured for an 8-recipe post), so: name
+    the recipes (tiny output), then extract + enrich each one in parallel, and
+    answer by the budget with whatever is finished.
+
+    Returns a Flask (response, status) tuple, or None when the post holds no
+    recipe / cannot be read (caller continues the normal pipeline).
+    """
+    def _build(recs, langs):
+        m = "photo_post_vision" if len(recs) <= 1 else "photo_post_multi_recipe"
+        return _photo_post_result(url, meta, image_urls, recs, langs, m,
+                                  source_type=source_type, provider=provider)
+
+    t_img = time.time()
+    data_urls = _post_image_data_urls(image_urls) if image_urls else []
+    if not data_urls and not caption:
+        return None
+    print(f"📥 {tag}: {len(data_urls)} image(s) ready in {time.time() - t_img:.2f}s")
+
+    deadline = t0 + max(8.0, EXTRACT_RECIPE_RESPONSE_BUDGET_SEC - 1.5)
+    outcome = _extract_post_recipes_parallel(data_urls, caption, meta, platform=platform, deadline=deadline)
+    if outcome is None:
+        return None
+    recipes, langs, expected, pending = outcome
+    if not recipes:
+        return None
+    result = _build(recipes, langs)
+    method = result["extraction"]["method"]
+
+    if not pending:
+        _recipe_cache.set(url_key, result)
+        print(f"✅ {tag}: {len(recipes)} recipe(s) via {method} in {time.time() - t0:.2f}s")
+        return jsonify(_apply_extract_recipe_image_pref(result)), 200
+
+    # Budget reached with recipes still in flight: return the finished ones now
+    # (NOT cached), and cache the complete set when the rest land so a retry of
+    # the same link gets all of them instantly.
+    result["partial"] = True
+    result["recipe_count_expected"] = expected
+    result["extraction"] = {**result["extraction"], "method": "photo_post_multi_recipe", "partial": True}
+
+    def _cache_full_when_done():
+        try:
+            full, full_langs = pending()
+            if len(full) > len(recipes):
+                _recipe_cache.set(url_key, _build(full, full_langs))
+                print(f"✅ {tag} (background): cached {len(full)}/{expected} recipe(s) "
+                      f"{time.time() - t0:.2f}s after request start")
+        except Exception as e:
+            print(f"⚠️ {tag} background completion failed: {type(e).__name__}: {str(e)[:150]}")
+
+    Thread(target=_cache_full_when_done, daemon=True).start()
+    print(f"⏱️ {tag}: budget reached — returning {len(recipes)}/{expected} recipe(s) "
+          f"in {time.time() - t0:.2f}s; the rest finish in the background")
+    return jsonify(_apply_extract_recipe_image_pref(result)), 200
 
 
 def _try_instagram_photo_post_fast_path(url: str, url_key: str):
@@ -10565,58 +10865,17 @@ def _try_instagram_photo_post_fast_path(url: str, url_key: str):
         if _recipe_has_ingredients_and_steps(r):
             recipes, method = [r], "caption_llm"
             print("📝 IG photo post: full recipe read from caption")
-    if not recipes:
-        data_urls = _post_image_data_urls(image_urls)
-        if not data_urls and not caption:
-            return None
-        t_llm = time.time()
-        try:
-            raw = extract_recipes_from_post_llm(data_urls, caption)
-        except Exception as e:
-            print(f"⚠️ IG photo-post extraction failed: {type(e).__name__}: {str(e)[:200]}")
-            return None
-        recipes = [_normalize_extracted_recipe(r) for r in raw]
-        recipes = [r for r in recipes if _recipe_has_usable_content(r) and (
-            r.get("ingredients") or r.get("instructions"))]
-        method = "photo_post_vision" if len(recipes) <= 1 else "photo_post_multi_recipe"
-        print(f"🧠 IG photo-post LLM: {len(recipes)} recipe(s) in {time.time() - t_llm:.2f}s")
-    if not recipes:
-        return None
+    if recipes:  # single complete recipe straight from the caption
+        result = _photo_post_result(
+            url, meta, image_urls, recipes, [_finalize_recipe_for_response(recipes[0], meta)], method,
+            source_type="instagram_post", provider="instagram.com")
+        _recipe_cache.set(url_key, result)
+        print(f"✅ IG photo post: 1 recipe via {method} in {time.time() - t0:.2f}s")
+        return jsonify(_apply_extract_recipe_image_pref(result)), 200
 
-    # Enrich every recipe (steps if missing → flagged, description, metadata).
-    def _fin(r):
-        return _finalize_recipe_for_response(r, meta)
-    if len(recipes) == 1:
-        langs = [_fin(recipes[0])]
-    else:
-        with ThreadPoolExecutor(max_workers=min(6, len(recipes))) as ex:
-            langs = list(ex.map(_fin, recipes))
-
-    first = recipes[0]
-    source = {
-        "type": "instagram_post",
-        "url": url,
-        "provider": "instagram.com",
-        "title": meta["title"] or first.get("name", ""),
-        "image": image_urls[0],
-        "source_type": determine_source_type(url),
-    }
-    result = {
-        "source": source,
-        "recipe": first,
-        "tags": extract_recipe_tags(first),
-        "transcript": None,
-        "extraction": {"method": method, "confidence": 0.7},
-        "meta": meta,
-        "language": langs[0],
-    }
-    if len(recipes) > 1:
-        result["recipes"] = recipes
-        result["recipe_count"] = len(recipes)
-    result = _apply_response_language(result, url, meta)
-    _recipe_cache.set(url_key, result)
-    print(f"✅ IG photo post: {len(recipes)} recipe(s) via {method} in {time.time() - t0:.2f}s")
-    return jsonify(_apply_extract_recipe_image_pref(result)), 200
+    return _photo_post_vision_response(
+        url, url_key, meta, image_urls, caption, t0,
+        platform="Instagram", source_type="instagram_post", provider="instagram.com", tag="IG photo post")
 
 
 def _facebook_photo_session_factories() -> list:
@@ -10698,57 +10957,53 @@ def _try_facebook_photo_post_fast_path(url: str, url_key: str, *, any_post: bool
         if _recipe_has_ingredients_and_steps(r):
             recipes, method = [r], "caption_llm"
             print("📝 FB photo post: full recipe read from caption")
-    if not recipes:
-        data_urls = _post_image_data_urls(image_urls) if image_urls else []
-        if not data_urls and not caption:
-            return None
-        t_llm = time.time()
-        try:
-            raw = extract_recipes_from_post_llm(data_urls, caption, platform="Facebook")
-        except Exception as e:
-            print(f"⚠️ FB photo-post extraction failed: {type(e).__name__}: {str(e)[:200]}")
-            return None
-        recipes = [_normalize_extracted_recipe(r) for r in raw]
-        recipes = [r for r in recipes if _recipe_has_usable_content(r) and (
-            r.get("ingredients") or r.get("instructions"))]
-        method = "photo_post_vision" if len(recipes) <= 1 else "photo_post_multi_recipe"
-        print(f"🧠 FB photo-post LLM: {len(recipes)} recipe(s) in {time.time() - t_llm:.2f}s")
-    if not recipes:
+    if recipes:  # single complete recipe straight from the caption
+        result = _photo_post_result(
+            url, meta, image_urls, recipes, [_finalize_recipe_for_response(recipes[0], meta)], method,
+            source_type="facebook_post", provider="facebook.com")
+        _recipe_cache.set(url_key, result)
+        print(f"✅ FB photo post: 1 recipe via {method} in {time.time() - t0:.2f}s")
+        return jsonify(_apply_extract_recipe_image_pref(result)), 200
+
+    return _photo_post_vision_response(
+        url, url_key, meta, image_urls, caption, t0,
+        platform="Facebook", source_type="facebook_post", provider="facebook.com", tag="FB photo post")
+
+
+_fb_wall_retry_state = _threading.local()
+
+
+def _retry_facebook_target_from_wall_error(url: str, download_error: str | None):
+    """yt-dlp was handed a Facebook share link it has no extractor for
+    (/share/r/<code>/ etc.), followed it to the login wall and failed with
+    "Unsupported URL: https://www.facebook.com/login/?next=<the real post>".
+
+    That happens whenever _resolve_share_url could not resolve the link itself
+    (Facebook does not always redirect a plain `requests` client the way it
+    redirects yt-dlp's impersonated browser). The real post is named in the
+    error, so run the pipeline ONCE more on it: a reel goes to yt-dlp's
+    Facebook extractor (which also gets the proxy fallback — a login wall
+    there is a "blocked" error, "Unsupported URL" is not), a photo goes to
+    the photo path. Returns a Flask (response, status) tuple or None.
+    """
+    if not _is_facebook_url(url) or getattr(_fb_wall_retry_state, "active", False):
         return None
-
-    def _fin(r):
-        return _finalize_recipe_for_response(r, meta)
-    if len(recipes) == 1:
-        langs = [_fin(recipes[0])]
-    else:
-        with ThreadPoolExecutor(max_workers=min(6, len(recipes))) as ex:
-            langs = list(ex.map(_fin, recipes))
-
-    first = recipes[0]
-    source = {
-        "type": "facebook_post",
-        "url": url,
-        "provider": "facebook.com",
-        "title": meta["title"] or first.get("name", ""),
-        "image": image_urls[0] if image_urls else "",
-        "source_type": determine_source_type(url),
-    }
-    result = {
-        "source": source,
-        "recipe": first,
-        "tags": extract_recipe_tags(first),
-        "transcript": None,
-        "extraction": {"method": method, "confidence": 0.7},
-        "meta": meta,
-        "language": langs[0],
-    }
-    if len(recipes) > 1:
-        result["recipes"] = recipes
-        result["recipe_count"] = len(recipes)
-    result = _apply_response_language(result, url, meta)
-    _recipe_cache.set(url_key, result)
-    print(f"✅ FB photo post: {len(recipes)} recipe(s) via {method} in {time.time() - t0:.2f}s")
-    return jsonify(_apply_extract_recipe_image_pref(result)), 200
+    target = fb_photo.target_from_unsupported_url_error(download_error or "")
+    if not target or target == url:
+        return None
+    print(f"🔁 Facebook wall error named the real post; retrying {url[:90]} as {target[:120]}")
+    _fb_wall_retry_state.active = True
+    try:
+        resp = extract_recipe_from_video_internal(target)
+    except Exception as e:
+        print(f"⚠️ Facebook wall retry failed: {type(e).__name__}: {str(e)[:200]}")
+        return None
+    finally:
+        _fb_wall_retry_state.active = False
+    status = resp[1] if isinstance(resp, tuple) and len(resp) > 1 else 200
+    if status != 200:
+        print(f"⚠️ Facebook wall retry of {target[:120]} returned HTTP {status}")
+    return resp
 
 
 def _try_slideshow_fallback_on_download_error(
@@ -10757,8 +11012,12 @@ def _try_slideshow_fallback_on_download_error(
     """
     Only invoked after the normal video download path fails.
     TikTok /photo/ and IG carousels only — regular TikTok/IG/YouTube videos are untouched.
+    Facebook: a share link that died on the login wall is retried as the post the wall names.
     Returns a Flask (response, status) tuple on success/failure, or None to keep the original error.
     """
+    fb_retry = _retry_facebook_target_from_wall_error(url, download_error)
+    if fb_retry is not None:
+        return fb_retry
     resolved = _resolve_tiktok_short_url(url)
     slideshow = _slideshow_image_urls(url, resolved=resolved)
     if (

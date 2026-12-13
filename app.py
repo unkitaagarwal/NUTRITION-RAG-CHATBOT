@@ -62,6 +62,7 @@ _plan_meal_history_lock = Lock()
 # shared across workers). See recipe_cache.py for design + invalidation.
 from recipe_cache import RecipeCache
 import facebook_photo_post as fb_photo
+import instagram_embed_post as ig_embed
 import threading as _threading
 _recipe_cache = RecipeCache()
 _recipe_cache_lock = Lock()  # now only guards _lang_detect_cache
@@ -10824,26 +10825,44 @@ def _try_instagram_photo_post_fast_path(url: str, url_key: str):
     if not shortcode:
         return None
     t0 = time.time()
+    image_urls, caption, via = None, "", "instaloader"
     L = _logged_in_instaloader(url)
-    if L is None:
-        print("📷 IG photo fast-path skipped: no logged-in Instagram session")
-        return None
-    try:
-        post = instaloader.Post.from_shortcode(L.context, shortcode)
-    except Exception as e:
-        print(f"⚠️ IG photo fast-path: post lookup failed: {str(e)[:150]}")
-        _ig_loader_trip(e)
-        return None
-    if post.typename == "GraphSidecar":
-        image_urls = [n.display_url for n in post.get_sidecar_nodes() if not n.is_video and n.display_url]
-    elif not post.is_video:
-        image_urls = [post.url] if post.url else []
+    post = None
+    if L is not None:
+        try:
+            post = instaloader.Post.from_shortcode(L.context, shortcode)
+        except Exception as e:
+            print(f"⚠️ IG photo fast-path: post lookup failed: {str(e)[:150]}")
+            _ig_loader_trip(e)
+    if post is not None:
+        if post.typename == "GraphSidecar":
+            image_urls = [n.display_url for n in post.get_sidecar_nodes() if not n.is_video and n.display_url]
+        elif not post.is_video:
+            image_urls = [post.url] if post.url else []
+        else:
+            return None  # a video post — the normal video pipeline handles it
+        caption = (post.caption or "").strip()
     else:
-        return None  # a video post — the normal video pipeline handles it
+        # No working Instagram session (cookies stale/flagged, or instaloader is
+        # in its back-off window). Without this the photo post falls through to
+        # yt-dlp, which can only say "There is no video in this post" → 400.
+        # The public embed needs no login.
+        embed = None
+        try:
+            embed = ig_embed.fetch_instagram_embed_post(
+                shortcode, proxy=SOCIAL_PROXY or None, proxy_first=SOCIAL_USE_PROXY)
+        except Exception as e:
+            print(f"⚠️ IG photo fast-path: embed fetch failed: {type(e).__name__}: {str(e)[:150]}")
+        if not embed:
+            print("📷 IG photo fast-path skipped: no logged-in Instagram session and the public embed "
+                  "was not readable")
+            return None
+        if embed["is_video"] or (not embed["image_urls"] and embed["has_video_children"]):
+            return None  # a video post — the normal video pipeline handles it
+        image_urls, caption, via = embed["image_urls"], embed["caption"], "embed"
     if not image_urls:
         return None
 
-    caption = (post.caption or "").strip()
     n_in_caption = _caption_recipe_count(caption)
     meta = {
         "title": (caption.splitlines() or [""])[0][:150],
@@ -10854,7 +10873,7 @@ def _try_instagram_photo_post_fast_path(url: str, url_key: str):
         "thumbnail": image_urls[0],
         "image_count": len(image_urls),
     }
-    print(f"📷 IG photo post: {len(image_urls)} image(s), caption {len(caption)} chars, "
+    print(f"📷 IG photo post ({via}): {len(image_urls)} image(s), caption {len(caption)} chars, "
           f"{n_in_caption} 'Ingredients' heading(s)")
 
     recipes: list[dict] = []

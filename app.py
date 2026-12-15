@@ -63,6 +63,8 @@ _plan_meal_history_lock = Lock()
 from recipe_cache import RecipeCache
 import facebook_photo_post as fb_photo
 import instagram_embed_post as ig_embed
+import pinterest_pin as pin_pin
+import webpage_recipe_links as web_recipe_links
 import threading as _threading
 _recipe_cache = RecipeCache()
 _recipe_cache_lock = Lock()  # now only guards _lang_detect_cache
@@ -413,6 +415,62 @@ def _needs_share_resolution(url: str) -> bool:
         return False
     # A login wall that still names its target (?next=<post>) is a wrapper too.
     return bool(_SHARE_PATH_RE.match(p.path or "")) or bool(fb_photo.login_wall_target(url))
+
+
+def _pinterest_follow_enabled() -> bool:
+    return (os.getenv("EXTRACT_RECIPE_PINTEREST_FOLLOW") or "1").strip().lower() not in (
+        "0", "false", "no",
+    )
+
+
+def _resolve_pinterest_destination(url: str) -> tuple[str, str | None]:
+    """If `url` is Pinterest/pin.it, follow its outbound recipe link when present.
+
+    Returns (url_to_extract, pin_og_image_or_None).
+
+    pin.it is ideally expanded to pinterest.com/pin/<id>/ by _resolve_share_url,
+    but that path sometimes lands on a login wall — so we also accept pin.it here
+    and fetch via fetch_html (Chrome impersonation + proxy/ScraperAPI ladder).
+
+    Pin pages rarely contain ingredients/steps as HTML (often only title/tags);
+    the real recipe may be on og:see_also / pinterestapp:source / JSON "link",
+    or burned into the pin image (recipe card). We return the pin og:image so
+    the webpage pipeline can OCR it when the destination has no ingredients.
+
+    On failure the original URL is returned unchanged (image may still be set).
+    """
+    host = (urlparse(url).hostname or "").lower()
+    if not _pinterest_follow_enabled() or not (
+        pin_pin.is_pinterest_pin_url(url) or pin_pin.is_pinterest_host(host)
+    ):
+        return url, None
+    pin_url = pin_pin.canonical_pinterest_pin_url(url) or url
+    pin_image = None
+    try:
+        pin_html = fetch_html(pin_url)
+    except Exception as e:
+        print(f"[pinterest] pin page fetch failed for {pin_url[:120]}: {type(e).__name__}: {str(e)[:160]}")
+        return url, None
+    try:
+        pin_soup = BeautifulSoup(pin_html, "lxml")
+        pin_image = extract_og_image(pin_soup)
+        # Prefer canonical pin URL from the document when we started from pin.it.
+        og_tag = pin_soup.find("meta", attrs={"property": "og:url"})
+        og_url = (og_tag.get("content") or "").strip() if og_tag else ""
+        if og_url and pin_pin.is_pinterest_pin_url(og_url):
+            pin_url = pin_pin.canonical_pinterest_pin_url(og_url) or og_url
+    except Exception:
+        pass
+    dest = pin_pin.extract_pinterest_destination_url(pin_html, pin_url=pin_url)
+    if not dest:
+        print(f"[pinterest] no outbound destination on pin {pin_url[:120]}")
+        return pin_url if pin_pin.is_pinterest_pin_url(pin_url) else url, pin_image
+    dest = _strip_tracking_params(dest)
+    if pin_pin.is_pinterest_host(urlparse(dest).hostname):
+        print(f"[pinterest] destination still on Pinterest; keeping pin URL")
+        return pin_url if pin_pin.is_pinterest_pin_url(pin_url) else url, pin_image
+    print(f"[pinterest] pin destination {pin_url[:90]} -> {dest[:120]}")
+    return dest, pin_image
 
 
 def _resolve_share_url(url: str) -> str:
@@ -4442,6 +4500,82 @@ def fetch_html(url: str, timeout: int | None = None) -> str:
         )
     raise direct_error
 
+
+def _jump_to_recipe_follow_enabled() -> bool:
+    return (os.getenv("EXTRACT_RECIPE_JUMP_TO_RECIPE") or "1").strip().lower() not in (
+        "0", "false", "no",
+    )
+
+
+def _prepare_webpage_url(url: str) -> tuple[str, str | None]:
+    """Fetch the page once; if it is a teaser with Jump To Recipe, follow that hop.
+
+    Returns (url_to_extract, prefetched_html_or_None). When we stay on the same
+    URL, the HTML is returned so the caller does not fetch twice. When we follow
+    a jump link, HTML is None and the caller fetches the destination (and the
+    cache key should use that destination URL).
+    """
+    if not _jump_to_recipe_follow_enabled():
+        return url, None
+    try:
+        html = fetch_html(url)
+    except Exception as e:
+        print(f"[webpage] prefetch failed for jump-to-recipe check ({type(e).__name__}); "
+              f"caller will retry fetch: {str(e)[:160]}")
+        return url, None
+    jump = web_recipe_links.extract_jump_to_recipe_url(html, url)
+    if not jump:
+        return url, html
+    jump = _strip_tracking_params(jump)
+    if jump.rstrip("/") == url.rstrip("/"):
+        return url, html
+    print(f"[webpage] jump-to-recipe {url[:90]} -> {jump[:120]}")
+    return jump, None
+
+
+def _fill_missing_ingredients_from_image(recipe: dict, image_url: str | None) -> bool:
+    """When page text/JSON-LD had no ingredients, OCR a recipe-card image via vision.
+
+    Common on Pinterest: ingredients are burned into the pin graphic, not in HTML.
+    Returns True if ingredients were filled from the image.
+    """
+    if not recipe or not image_url:
+        return False
+    if (os.getenv("EXTRACT_RECIPE_IMAGE_FALLBACK") or "1").strip().lower() in ("0", "false", "no"):
+        return False
+    if _recipe_has_named_ingredients(recipe):
+        return False
+    try:
+        print(f"🖼️ No ingredients in page text; trying vision on image: {image_url[:120]}")
+        data_urls = _fetch_image_data_urls([image_url])
+        if not data_urls:
+            print("🖼️ Could not download page/pin image for vision")
+            return False
+        vision = extract_recipe_from_images_llm(data_urls)
+        if not isinstance(vision, dict):
+            return False
+        v_ings = [
+            i for i in (vision.get("ingredients") or [])
+            if isinstance(i, dict) and (i.get("name") or "").strip()
+        ]
+        if not v_ings:
+            print("🖼️ Vision saw no ingredients on the image")
+            return False
+        recipe["ingredients"] = v_ings
+        v_steps = _clean_instruction_list(vision.get("instructions"), strip_numbering=True)
+        existing = _clean_instruction_list(recipe.get("instructions"), strip_numbering=True)
+        if v_steps and (recipe.get("instructions_generated") or not existing):
+            recipe["instructions"] = v_steps
+            recipe.pop("instructions_generated", None)
+        if not (recipe.get("name") or "").strip() and (vision.get("name") or "").strip():
+            recipe["name"] = str(vision.get("name")).strip()
+        print(f"🖼️ Vision filled {len(v_ings)} ingredient(s) from page/pin image")
+        return True
+    except Exception as e:
+        print(f"🖼️ Vision ingredient fallback failed: {type(e).__name__}: {e}")
+        return False
+
+
 def extract_og_image(soup: BeautifulSoup) -> str | None:
     og = soup.find("meta", property="og:image")
     if og and og.get("content"):
@@ -6367,6 +6501,26 @@ def extract_recipe():
                     "user_message": "That link doesn't look valid. Please check the URL.",
                 }), 400
 
+    # Pinterest pins are cards, not recipes: follow the outbound destination
+    # (blog/recipe site) before the webpage pipeline so jsonld/html_llm see the
+    # real ingredients/steps. Also keep the pin og:image — many pins burn the
+    # ingredient list into the graphic, with nothing useful in HTML.
+    # Runs after pin.it resolution above; also handles pin.it when share-resolve
+    # hit a login wall and left the short URL unchanged.
+    pinterest_pin_image = None
+    _pin_host = (urlparse(url).hostname or "").lower()
+    if pin_pin.is_pinterest_pin_url(url) or pin_pin.is_pinterest_host(_pin_host):
+        followed, pinterest_pin_image = _resolve_pinterest_destination(url)
+        if followed and followed != url:
+            print(f"[extract-recipe] pinterest followed: {url[:90]} -> {followed[:90]}")
+            url = followed
+            ok, err = validate_video_url(url)
+            if not ok:
+                return jsonify({
+                    "error": err,
+                    "user_message": "That link doesn't look valid. Please check the URL.",
+                }), 400
+
     # Decide type
     url_is_video = is_video_url(url)
     if mode == "video":
@@ -6380,6 +6534,19 @@ def extract_recipe():
         return extract_recipe_from_video_internal(url)
 
     # Webpage pipeline
+    # Teaser/mirror pages (e.g. Payhip blog posts linked from Pinterest) often
+    # only have an intro + "Jump To Recipe" pointing at the real recipe URL.
+    # Follow that hop before caching/extracting so we key and parse the page
+    # that actually has ingredients / JSON-LD.
+    url, prefetched_html = _prepare_webpage_url(url)
+    if prefetched_html is None:
+        ok, err = validate_video_url(url)
+        if not ok:
+            return jsonify({
+                "error": err,
+                "user_message": "That link doesn't look valid. Please check the URL.",
+            }), 400
+
     # ── Cache check ──────────────────────────────────────────────────────────
     webpage_key = hashlib.sha256(url.encode()).hexdigest()
     if not _get_extract_recipe_no_cache():
@@ -6391,7 +6558,7 @@ def extract_recipe():
     # ─────────────────────────────────────────────────────────────────────────
 
     try:
-        html = fetch_html(url)
+        html = prefetched_html if prefetched_html is not None else fetch_html(url)
         recipes, soup = extract_jsonld_recipes(html)
 
         image = None
@@ -6407,6 +6574,16 @@ def extract_recipe():
             recipe = extract_recipe_from_webpage_llm(page_text)
             image = extract_og_image(soup)
             method = "html_llm"
+
+        if not image:
+            image = extract_og_image(soup)
+        # Pinterest recipe cards often have ingredients only in the pin image.
+        # Prefer the page image; fall back to the pin og:image we saved earlier.
+        vision_image = image or pinterest_pin_image
+        if _fill_missing_ingredients_from_image(recipe, vision_image):
+            method = f"{method}+image_vision" if method else "image_vision"
+            if not image and pinterest_pin_image:
+                image = pinterest_pin_image
 
         # Determine source type and extract tags
         source_type = determine_source_type(url)

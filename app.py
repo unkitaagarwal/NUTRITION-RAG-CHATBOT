@@ -607,6 +607,14 @@ def _canonicalize_social_video_url(url: str) -> str:
         host = (p.hostname or "").lower()
     except Exception:
         return url
+    if _is_facebook_host(host) and fb_photo.is_facebook_post_permalink(url):
+        # story.php / permalink.php / <page>/posts/<id>: drop the per-share
+        # params (rdid, post_id, mibextid, trailing "#") but keep the ones that
+        # identify the post — one cache key per post, and a clean embed href.
+        try:
+            return fb_photo.canonical_facebook_url(url)
+        except Exception:
+            return url
     if not any(host == h or host.endswith("." + h) for h in ("tiktok.com", "instagram.com")):
         return url
     if host in ("vt.tiktok.com", "vm.tiktok.com") or re.search(r"^/t/", p.path or ""):
@@ -814,6 +822,10 @@ def _blocked_error(exc: Exception) -> bool:
             # Instagram served an empty/HTML body to the logged-in API call
             # (stale or flagged session cookies) — newer yt-dlp makes this fatal:
             "failed to parse json",
+            # Instagram refused the logged-out request (datacenter IP is
+            # rate-limited / distrusted) — the same post usually loads from a
+            # residential IP, so let the SOCIAL_PROXY retry run:
+            "empty media response",
         )
     )
 
@@ -840,6 +852,26 @@ def _is_instagram_url(url: str) -> bool:
 def _ig_stale_cookie_error(exc: Exception) -> bool:
     s = str(exc).lower()
     return any(m in s for m in _IG_STALE_COOKIE_MARKERS)
+
+
+# Errors that mean the Instagram SESSION itself is dead (not just this post):
+# once seen, stop sending the cookies for a while instead of paying a doomed
+# logged-in attempt on every metadata + download call. Narrower than
+# _IG_STALE_COOKIE_MARKERS on purpose — "empty media response" / "login
+# required" can also be about one post, so they don't pause the cookies.
+_IG_DEAD_SESSION_MARKERS = (
+    "failed to parse json",
+    "cookies are no longer valid",
+)
+_IG_COOKIES_DISABLED_UNTIL = 0.0
+# Same default as the instaloader backoff. 0 = never pause (old behaviour).
+# Per gunicorn worker; a deploy with fresh cookies restarts workers and clears it.
+_IG_COOKIE_DISABLE_SECONDS = int(os.getenv("IG_COOKIE_DISABLE_SECONDS", "900"))
+
+
+def _ig_dead_session_error(exc: Exception) -> bool:
+    s = str(exc).lower()
+    return any(m in s for m in _IG_DEAD_SESSION_MARKERS)
 
 
 def _proxy_config_error(exc: Exception) -> bool:
@@ -882,13 +914,16 @@ def _ydl_extract_impl(ydl_opts: dict, video_url: str, *, download: bool):
     """Run yt-dlp extract_info with direct-first / cookie-less / proxy fallback.
 
     1. Direct connection with the given options (cookies if configured).
+       Instagram cookies are skipped while they are paused (see step 2).
     2. Instagram only: if the error looks like stale/flagged session cookies,
-       retry ONCE without cookies (yt-dlp's logged-out path).
+       retry ONCE without cookies (yt-dlp's logged-out path). If the session
+       itself is dead, pause the cookies for IG_COOKIE_DISABLE_SECONDS so the
+       next calls go straight to the logged-out path.
     3. If the site blocks the host IP and a fallback proxy is configured
        (YT_PROXY for YouTube, SOCIAL_PROXY for FB/IG/TikTok), retry ONCE via
        the proxy — unless the proxy recently failed with a config error (407).
     """
-    global _PROXY_DISABLED_UNTIL
+    global _PROXY_DISABLED_UNTIL, _IG_COOKIES_DISABLED_UNTIL
 
     # Plain-text errors: no ANSI colour codes in logs / API "details".
     ydl_opts = {**ydl_opts, "color": {"stdout": "no_color", "stderr": "no_color"}}
@@ -896,6 +931,14 @@ def _ydl_extract_impl(ydl_opts: dict, video_url: str, *, download: bool):
     def _run(opts: dict):
         with yt_dlp.YoutubeDL(opts) as ydl:
             return ydl.extract_info(video_url, download=download)
+
+    # Instagram cookies recently rejected → don't send them again yet.
+    if (
+        ydl_opts.get("cookiefile")
+        and time.time() < _IG_COOKIES_DISABLED_UNTIL
+        and _is_instagram_url(video_url)
+    ):
+        ydl_opts = {k: v for k, v in ydl_opts.items() if k != "cookiefile"}
 
     try:
         return _run(ydl_opts)
@@ -909,6 +952,12 @@ def _ydl_extract_impl(ydl_opts: dict, video_url: str, *, download: bool):
         and _ig_stale_cookie_error(last_err)
     ):
         print(f"🍪 Instagram cookies look stale/flagged ({str(last_err)[:80]}...); retrying without cookies")
+        if _IG_COOKIE_DISABLE_SECONDS > 0 and _ig_dead_session_error(last_err):
+            _IG_COOKIES_DISABLED_UNTIL = time.time() + _IG_COOKIE_DISABLE_SECONDS
+            print(
+                f"⏸️ Instagram cookies paused for {_IG_COOKIE_DISABLE_SECONDS}s "
+                "(session not accepted) — refresh YTDLP_COOKIES_B64 / YTDLP_COOKIES_FILE"
+            )
         no_cookie_opts = {k: v for k, v in ydl_opts.items() if k != "cookiefile"}
         try:
             return _run(no_cookie_opts)
@@ -1726,13 +1775,13 @@ def _generate_meal_image_b64(
     fast_mode: bool = True,
     log_prefix: str = "meal-image",
     log_context: str = "",
-    model: str = "gpt-image-1",
+    model: str = "gpt-image-2.5-flare",
     size: str = "1024x1024",
     quality: str = "low",
 ) -> str | None:
     """
     Shared meal image generation (same as /recommend-meals):
-    defaults gpt-image-1, 1024x1024, quality=low; returns base64 for Firebase upload.
+    defaults gpt-image-2.5-flare, 1024x1024, quality=low; returns base64 for Firebase upload.
     Callers may override model/size/quality (e.g. /ask-recipes reads them from env).
     """
     ctx = f" {log_context}" if log_context else ""
@@ -11115,12 +11164,19 @@ def _try_facebook_photo_post_fast_path(url: str, url_key: str, *, any_post: bool
             proxy=SOCIAL_PROXY or None,
             proxy_first=SOCIAL_USE_PROXY,
             budget_sec=max(6.0, EXTRACT_RECIPE_RESPONSE_BUDGET_SEC - 6.0),
+            # EXTRACT_RECIPE_FB_DEBUG=1: keep the HTML Facebook answered with
+            # when it could not be parsed (debug_dumps/fb_page_*.html, fb_embed_*.html).
+            dump_dir=(
+                os.path.join(os.path.dirname(os.path.abspath(__file__)), "debug_dumps")
+                if (os.getenv("EXTRACT_RECIPE_FB_DEBUG") or "").strip().lower() in ("1", "true", "yes")
+                else None
+            ),
         )
     except Exception as e:
         print(f"⚠️ FB photo fast-path: fetch failed: {type(e).__name__}: {str(e)[:150]}")
         return None
     if not post:
-        print(f"📷 FB photo post: could not read {url[:120]} (walled on page and embed)")
+        print(f"📷 FB photo post: could not read {url[:120]} (page and embed both failed — see [fb-photo] lines above)")
         return None
     image_urls = post["image_urls"]
     caption = (post["caption"] or "").strip()
@@ -11202,6 +11258,29 @@ def _retry_facebook_target_from_wall_error(url: str, download_error: str | None)
     return resp
 
 
+def _try_facebook_post_after_no_video(url: str, url_key: str, download_error):
+    """Facebook post permalinks (story.php?story_fbid=..., permalink.php,
+    <page>/posts/<id>) are often a photo or text post. yt-dlp's Facebook
+    extractor accepts the URL, loads the page and then fails with
+    "No video formats found!" (or "Unsupported URL" on a login wall) — direct
+    and via proxy alike, because there is no video to find. When the download
+    error says exactly that, read the post (caption + photos) from Facebook's
+    public embed instead. Returns a Flask (response, status) tuple, or None to
+    keep the original error (not Facebook, a different error, unreadable post,
+    or no recipe in it).
+    """
+    if not download_error or not _is_facebook_url(url):
+        return None
+    if not fb_photo.download_error_means_no_video(str(download_error)):
+        return None
+    if fb_photo.facebook_photo_ref(url):
+        # A photo URL already went through the photo path before yt-dlp ran
+        # (and failed there) — fetching the same page + embed again cannot help.
+        return None
+    print(f"📷 Facebook: no video at {url[:120]} — reading it as a photo/text post")
+    return _try_facebook_photo_post_fast_path(url, url_key, any_post=True)
+
+
 def _try_slideshow_fallback_on_download_error(
     url: str, url_key: str, *, download_error: str | None = None
 ):
@@ -11225,10 +11304,12 @@ def _try_slideshow_fallback_on_download_error(
         slideshow = _fetch_tiktok_photo_slideshow(url, resolved=resolved)
     if not slideshow and _is_instagram_post_url(url):
         slideshow = _fetch_instagram_carousel_slideshow(url)
-    if not slideshow and _is_facebook_url(url) and "unsupported url" in (download_error or "").lower():
+    if not slideshow:
         # yt-dlp found no video at all (a photo/text post, or a share link that
         # only ever resolved to a login wall). Read the post via the public embed.
-        return _try_facebook_photo_post_fast_path(url, url_key, any_post=True)
+        fb_post = _try_facebook_post_after_no_video(url, url_key, download_error)
+        if fb_post is not None:
+            return fb_post
     if not slideshow:
         return None
     cache_url = resolved if _is_tiktok_photo_url(resolved) else url
@@ -11870,6 +11951,7 @@ def extract_recipe_from_video_internal(video_url: str):
             }), 500
 
         transcript_text = ""
+        video_dl_error = None  # set when the parallel low-res video download failed
         transcript_extraction_method = "transcript_llm"
 
         if is_youtube_url(video_url):
@@ -12000,6 +12082,7 @@ def extract_recipe_from_video_internal(video_url: str):
 
             temp_dir = video_dl.get("temp_dir")
             video_path = video_dl.get("path")
+            video_dl_error = video_dl.get("error")
             meta = _merge_video_download_meta(video_url, video_dl.get("meta"), audio_dl.get("meta"))
             print(f"✅ Downloads finished in {time.time() - t0:.2f}s (audio={'ok' if audio_dl.get('bytes') else 'skip'}, video={'ok' if video_path else 'skip'})")
 
@@ -12016,6 +12099,14 @@ def extract_recipe_from_video_internal(video_url: str):
 
         # 3) Vision only when transcript is not usable (no upfront parallel vision)
         if not has_usable_transcript:
+            # Facebook post with no video in it: the vision fallback would only
+            # repeat the same failed download (direct + proxy). Read the post instead.
+            fb_post_tried = False
+            if not video_path and video_dl_error is not None:
+                fb_post_tried = fb_photo.download_error_means_no_video(str(video_dl_error))
+                fb_post_resp = _try_facebook_post_after_no_video(video_url, url_key, video_dl_error)
+                if fb_post_resp is not None:
+                    return fb_post_resp
             print("🎬 No usable transcript; running frame+vision fallback...")
             _run_vision()
             recipe = vision_result.get("recipe")
@@ -12026,6 +12117,11 @@ def extract_recipe_from_video_internal(video_url: str):
                 tags = extract_recipe_tags(recipe)
                 _result = {"source": source, "recipe": recipe, "tags": tags, "transcript": None, "extraction": {"method": extraction_method, "confidence": 0.5}, "meta": meta}
                 return _return_video_extract_result(_result, url_key, video_url, meta, language=lang)
+            if not fb_post_tried:
+                fb_post_resp = _try_facebook_post_after_no_video(
+                    video_url, url_key, vision_result.get("error"))
+                if fb_post_resp is not None:
+                    return fb_post_resp
             return jsonify({
                 "error": "Failed to extract recipe from video",
                 "user_message": "We couldn't extract a recipe from this link. Please try another or add the recipe manually.",
@@ -12267,7 +12363,7 @@ app.register_blueprint(
 # inject the same nutrition step and the meal-image generator /recommend-meals uses.
 
 # Image model settings for /ask-recipes (configurable in .env / Render).
-ASK_RECIPES_IMAGE_MODEL = (os.getenv("ASK_RECIPES_IMAGE_MODEL") or "gpt-image-1-mini").strip()
+ASK_RECIPES_IMAGE_MODEL = (os.getenv("ASK_RECIPES_IMAGE_MODEL") or "gpt-image-2.5-flare").strip()
 ASK_RECIPES_IMAGE_SIZE = (os.getenv("ASK_RECIPES_IMAGE_SIZE") or "1024x1024").strip()
 ASK_RECIPES_IMAGE_QUALITY = (os.getenv("ASK_RECIPES_IMAGE_QUALITY") or "low").strip()
 # Shrink before upload: ~1-2 MB PNG -> ~100-150 KB WebP/JPEG; faster cards, less storage/egress.

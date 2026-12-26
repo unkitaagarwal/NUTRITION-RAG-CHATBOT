@@ -171,6 +171,41 @@ def _reel_id_from_story_url(p) -> str | None:
     return None
 
 
+# Post permalinks: the URL names a POST, which may hold a video, photos or only
+# text. yt-dlp's Facebook extractor accepts these and, when the post has no
+# video, fails with "No video formats found!".
+_POST_PERMALINK_RES = (
+    re.compile(r"^/(?:story|permalink)\.php/?$", re.I),          # ?story_fbid=<post>&id=<page>
+    re.compile(r"^/[^/]+/posts/[^/]+/?$", re.I),                 # /<page>/posts/<id or pfbid>
+    re.compile(r"^/groups/[^/]+/(?:permalink|posts)/[^/]+/?$", re.I),
+)
+
+
+def is_facebook_post_permalink(url: str) -> bool:
+    """True for story.php / permalink.php / <page>/posts/<id> / group post URLs."""
+    try:
+        p = urlparse(url or "")
+        if not is_facebook_host(p.hostname):
+            return False
+        path = p.path or ""
+        if _POST_PERMALINK_RES[0].match(path):
+            fbid = (parse_qs(p.query).get("story_fbid") or [""])[0]
+            return bool(fbid)
+        return any(rx.match(path) for rx in _POST_PERMALINK_RES[1:])
+    except Exception:
+        return False
+
+
+# yt-dlp errors that mean "this Facebook URL has no video to download" (as
+# opposed to a timeout, a too-long video, ffmpeg trouble ...).
+_NO_VIDEO_ERROR_MARKERS = ("unsupported url", "no video formats found")
+
+
+def download_error_means_no_video(error: str | None) -> bool:
+    s = (error or "").lower()
+    return any(m in s for m in _NO_VIDEO_ERROR_MARKERS)
+
+
 _UNSUPPORTED_URL_RE = re.compile(r"Unsupported URL:\s*(https?://[^\s'\"<>\x1b]+)", re.I)
 
 
@@ -179,12 +214,20 @@ def target_from_unsupported_url_error(error: str) -> str | None:
 
     yt-dlp's generic extractor follows a share link to Facebook's login wall
     and reports  "ERROR: Unsupported URL: https://www.facebook.com/login/?next=<post>".
-    The post it could not reach is right there in ?next=.
+    The post it could not reach is right there in ?next=. When there is no
+    wall, the error names the post itself (photo.php / story.php).
     """
     m = _UNSUPPORTED_URL_RE.search(error or "")
     if not m:
         return None
-    target = login_wall_target(m.group(1).rstrip(".,;)"))
+    named = m.group(1).rstrip(".,;)")
+    target = login_wall_target(named)
+    if not target and (facebook_photo_ref(named) or is_facebook_post_permalink(named)):
+        # No wall this time: yt-dlp followed the share link all the way to the
+        # post and reports THAT as unsupported, e.g.
+        #   "Unsupported URL: https://www.facebook.com/photo.php?fbid=..&set=a...&share_url=.."
+        # (a photo — nothing for yt-dlp to download, but the photo path reads it).
+        target = named
     if not target or re.match(r"^/share(?:/|$)", urlparse(target).path or "", re.I):
         return None
     return canonical_facebook_url(target)
@@ -385,12 +428,59 @@ def embed_url_for(url: str) -> str:
             + quote(url, safe="") + "&show_text=true&width=500")
 
 
-def _get(session, url, *, proxies, timeout, log):
+_CREDS_RE = re.compile(r"//[^/@\s]+@")
+
+
+def _err_text(e: Exception) -> str:
+    """Exception type + the END of its message (requests puts the actual cause —
+    "407 Proxy Authentication Required", "timed out" — last), credentials removed."""
+    msg = _CREDS_RE.sub("//***@", str(e))
+    return f"{type(e).__name__}: {'…' + msg[-220:] if len(msg) > 220 else msg}"
+
+
+def _describe_unparsed(html: str) -> str:
+    """Why a 200 page gave us nothing — for the log line."""
+    m = re.search(r"<title[^>]*>(.*?)</title>", html[:200000], re.S | re.I)
+    title = re.sub(r"\s+", " ", m.group(1)).strip()[:80] if m else ""
+    low = html.lower()
+    flags = [name for name, hit in (
+        ("login-form", 'id="login_form"' in low or 'name="login"' in low or "/login/device-based" in low),
+        ("no-message-json", '"message":{' not in html),
+        ("no-fbcdn-image", "fbcdn.net" not in low),
+        ("no-post_message", "post_message" not in low and "usercontent" not in low),
+    ) if hit]
+    return f"{len(html)} bytes, title={title!r}, {'/'.join(flags) or 'content markers present'}"
+
+
+def _dump(dump_dir, kind: str, url: str, html: str, log) -> None:
+    if not dump_dir or not html:
+        return
     try:
+        import hashlib
+        import os
+        os.makedirs(dump_dir, exist_ok=True)
+        path = os.path.join(
+            dump_dir, f"fb_{kind}_{hashlib.sha256(url.encode()).hexdigest()[:12]}.html")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write(html)
+        log(f"[fb-photo] dumped unparsed {kind} HTML to {path}")
+    except Exception as e:  # noqa: BLE001 — diagnostics must never break the request
+        log(f"[fb-photo] dump failed: {type(e).__name__}")
+
+
+def _get(session, url, *, proxies, timeout, log, dead_routes=None):
+    route = "proxy" if proxies else "direct"
+    try:
+        # Short CONNECT timeout: a dead proxy must not eat the whole budget.
         resp = session.get(url, headers=_NAV_HEADERS, allow_redirects=True,
-                           timeout=timeout, proxies=proxies)
+                           timeout=(min(5.0, timeout), timeout), proxies=proxies)
     except requests.exceptions.RequestException as e:
-        log(f"[fb-photo] {'proxy' if proxies else 'direct'} fetch failed: {str(e)[:140]}")
+        log(f"[fb-photo] {route} fetch failed: {_err_text(e)}")
+        # Could not even connect (proxy down / bad credentials / no route):
+        # the next request over the same route would fail the same way.
+        if dead_routes is not None and isinstance(e, (
+                requests.exceptions.ConnectionError, requests.exceptions.ConnectTimeout)):
+            dead_routes.add(route)
         return None
     final = urlparse(resp.url or url)
     if _is_wall_path(final.path):
@@ -411,6 +501,7 @@ def fetch_facebook_photo_post(
     timeout: float = 10.0,
     budget_sec: float = 18.0,
     log=print,
+    dump_dir: str | None = None,
 ) -> dict | None:
     """Caption + image URLs for a Facebook photo/post URL, or None.
 
@@ -418,6 +509,9 @@ def fetch_facebook_photo_post(
       for the photo PAGE (e.g. cookie-less first, then the logged-in jar). The
       embed plugin is always fetched cookie-less — it is public by design.
     proxy: optional fallback proxy URL (direct is tried first unless proxy_first).
+      A route that fails to CONNECT is not tried again within this call.
+    dump_dir: when set, HTML that was fetched (HTTP 200) but could not be
+      parsed is written there for inspection.
 
     Result: {'caption', 'image_urls', 'author', 'canonical', 'source', 'url'}
     where source is 'page', 'embed' or 'page+embed'.
@@ -434,14 +528,24 @@ def fetch_facebook_photo_post(
     def _left() -> float:
         return budget_sec - (time.time() - t0)
 
+    dead_routes: set[str] = set()
+
+    def _route(proxies) -> str:
+        return "proxy" if proxies else "direct"
+
     page = None
     if ref:  # only photo URLs have a page we know how to parse
         for proxies in routes:
             for make in session_factories:
-                if _left() <= 1:
+                if _left() <= 1 or _route(proxies) in dead_routes:
                     break
-                html = _get(make(), target, proxies=proxies, timeout=min(timeout, _left()), log=log)
+                html = _get(make(), target, proxies=proxies, timeout=min(timeout, _left()),
+                            log=log, dead_routes=dead_routes)
                 page = parse_photo_page(html, ref["fbid"]) if html else None
+                if html and not page:
+                    log(f"[fb-photo] {_route(proxies)} photo page fetched but unreadable: "
+                        f"{_describe_unparsed(html)}")
+                    _dump(dump_dir, "page", target, html, log)
                 if page and page["image_urls"]:
                     break
                 page = page if (page and page["caption"]) else None
@@ -457,9 +561,15 @@ def fetch_facebook_photo_post(
         for proxies in routes:
             if _left() <= 1:
                 break
+            if _route(proxies) in dead_routes:
+                continue
             html = _get(requests.Session(), embed_url_for(target), proxies=proxies,
-                        timeout=min(timeout, _left()), log=log)
+                        timeout=min(timeout, _left()), log=log, dead_routes=dead_routes)
             embed = parse_embed_page(html) if html else None
+            if html and not embed:
+                log(f"[fb-photo] {_route(proxies)} embed fetched but unreadable: "
+                    f"{_describe_unparsed(html)}")
+                _dump(dump_dir, "embed", target, html, log)
             if embed:
                 break
 

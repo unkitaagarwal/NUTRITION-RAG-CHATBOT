@@ -52,6 +52,10 @@ load_dotenv()
 client = OpenAI()
 app = Flask(__name__)
 
+@app.route("/healthz", methods=["GET"])
+def healthz():
+    return jsonify({"status": "ok"}), 200
+
 # In-memory de-dup memory for /recommend-meals/day calls per plan_id.
 # This keeps day plans distinct for sequential calls using the same plan_id.
 _plan_meal_name_history = defaultdict(set)
